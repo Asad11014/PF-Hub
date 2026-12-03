@@ -24,7 +24,7 @@ function exportEodCsv({ date, meta, byClient, byCourier, asns }) {
   rows.push(['Orders Despatched', meta.totalOrders])
   rows.push(['Total Parcels', meta.totalParcels])
   rows.push(['Active Clients', meta.activeClients])
-  rows.push(['Tracked Consignments (RM/APC/FedEx)', meta.trackedConsignments])
+  rows.push(['Couriers Used', meta.couriersUsed])
   rows.push(['ASNs Booked In', meta.totalAsns])
   rows.push([])
 
@@ -34,8 +34,12 @@ function exportEodCsv({ date, meta, byClient, byCourier, asns }) {
   rows.push([])
 
   rows.push(['Consignments by Courier'])
-  rows.push(['Courier', 'Orders', 'Consignments'])
-  byCourier.forEach(r => rows.push([r.courier, r.orders, r.consignments]))
+  rows.push(['Courier', 'Service', 'Orders', 'Consignments'])
+  byCourier.forEach(r => {
+    rows.push([r.courier, 'All services', r.orders, r.consignments])
+    if ((r.services || []).length > 1) r.services.forEach(sv => rows.push([r.courier, sv.name, sv.orders, sv.consignments]))
+    else if (r.services?.[0] && r.services[0].name !== r.courier) rows.push([r.courier, r.services[0].name, r.services[0].orders, r.services[0].consignments])
+  })
   rows.push([])
 
   rows.push(['ASNs Booked In Today'])
@@ -87,8 +91,20 @@ export default function EodDespatch() {
     { key: 'parcels',    label: 'Parcels', align: 'right' },
   ]
 
+  // Services under a carrier (e.g. RM Tracked 48 · RM Tracked 24), unless the
+  // carrier is itself the only service name.
+  const servicesOf = r => (r.services || []).filter(sv => !(r.services.length === 1 && sv.name === r.courier))
   const courierColumns = [
-    { key: 'courier',      label: 'Courier',      render: r => <span className="font-semibold">{r.courier}</span> },
+    { key: 'courier',      label: 'Courier',      render: r => (
+      <div>
+        <span className="font-semibold">{r.courier}</span>
+        {servicesOf(r).length > 0 && (
+          <div className="font-mono text-[10px] text-ink-muted mt-0.5">
+            {servicesOf(r).map(sv => `${sv.name} ${sv.orders}`).join(' · ')}
+          </div>
+        )}
+      </div>
+    ) },
     { key: 'orders',       label: 'Orders',       align: 'right' },
     { key: 'consignments', label: 'Consignments', align: 'right',
       render: r => <span className="font-semibold text-primary">{r.consignments}</span> },
@@ -133,7 +149,7 @@ export default function EodDespatch() {
             <StatCard label="Orders Despatched" value={meta.totalOrders?.toLocaleString()} />
             <StatCard label="Total Parcels"     value={meta.totalParcels?.toLocaleString()} />
             <StatCard label="Active Clients"    value={meta.activeClients} />
-            <StatCard label="Tracked Consignments" value={meta.trackedConsignments?.toLocaleString()} accent="success" />
+            <StatCard label="Couriers Used"     value={meta.couriersUsed} />
             <StatCard label="ASNs Booked In"    value={meta.totalAsns} accent={meta.totalAsns > 0 ? 'success' : undefined} />
           </div>
         )}
@@ -150,9 +166,9 @@ export default function EodDespatch() {
             <div className="font-mono text-[9px] text-primary uppercase tracking-widest">▸ Consignments by Courier</div>
             {byCourier && <SortableTable columns={courierColumns} rows={byCourier} emptyMessage="No consignments today yet." />}
             <p className="font-mono text-[10px] text-ink-dim leading-relaxed pt-1">
-              Consignments = total parcels. Royal Mail is typically 1 per order; APC and FedEx
-              may split an order across several parcels. Only these three carriers are tracked.
-              {meta?.otherOrders > 0 && ` ${meta.otherOrders} order${meta.otherOrders !== 1 ? 's' : ''} on other couriers excluded.`}
+              Consignments = total parcels. Royal Mail is typically 1 per order; APC, FedEx and
+              pallet services may split an order across several parcels. Every courier used today is
+              listed, with its services underneath.
             </p>
           </div>
         </div>

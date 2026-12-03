@@ -1,10 +1,11 @@
 // End-of-Day Despatch Summary
 // A snapshot of today's despatch activity — how busy the warehouse was.
-// Counts orders despatched today per client, and consignments (parcels)
-// per courier for the three carriers that matter operationally: Royal Mail,
-// APC and FedEx. Royal Mail is almost always 1 parcel/order; APC and FedEx
-// frequently split an order across multiple parcels, so their consignment
-// total usually exceeds their order count.
+// Counts orders despatched today per client, and consignments (parcels) per
+// courier for every courier used: Royal Mail, APC and FedEx services are
+// grouped under their carrier, DTD pallets and InXpress likewise, and any other
+// service (Collection in Person, Our Van, Clients Courier, …) is listed under
+// its own name. Royal Mail is almost always 1 parcel/order; APC, FedEx and
+// pallet services often split an order across several parcels.
 //
 // Data is fetched LIVE from Mintsoft (not the local DB) so the figures are
 // accurate at the moment the report is run, regardless of last sync time.
@@ -22,15 +23,48 @@ const meta = {
 
 const PAGE_LIMIT = 100;
 
-// Map a Mintsoft courier service name to one of the three tracked carriers.
-// Returns null for couriers we don't report on.
+// Map a Mintsoft courier service name to the carrier it is grouped under.
+// Every order gets a carrier: known carriers by name, otherwise the service
+// name itself, so no courier is ever left out.
+const CARRIERS = [
+  [/^rm\b|^rm\d|royal mail/i, 'Royal Mail'],
+  [/^apc\b/i, 'APC'],
+  [/fedex/i, 'FedEx'],
+  [/^dtd\b|door to door/i, 'DTD Pallet'],
+  [/inxpress/i, 'InXpress'],
+  [/\bdpd\b/i, 'DPD'],
+  [/\bdhl\b/i, 'DHL'],
+  [/\bups\b/i, 'UPS'],
+  [/parcelforce/i, 'Parcelforce'],
+  [/\bevri\b|hermes/i, 'Evri'],
+  [/yodel/i, 'Yodel'],
+];
 function courierCategory(name) {
-  if (!name) return null;
-  const n = name.toLowerCase();
-  if (n.startsWith('rm ') || n.includes('royal mail')) return 'Royal Mail';
-  if (n.startsWith('apc'))                              return 'APC';
-  if (n.includes('fedex'))                             return 'FedEx';
-  return null;
+  const n = String(name || '').trim();
+  if (!n) return 'No courier set';
+  for (const [re, carrier] of CARRIERS) if (re.test(n)) return carrier;
+  return n;
+}
+
+// Orders → [{ courier, orders, consignments, services: [{ name, orders, consignments }] }],
+// busiest first.
+function aggregateByCourier(orders) {
+  const agg = {};
+  for (const o of orders) {
+    const service = String(o.CourierServiceName || '').trim() || 'No courier set';
+    const carrier = courierCategory(o.CourierServiceName);
+    const parcels = o.NumberOfParcels || 1;
+    const c = (agg[carrier] = agg[carrier] || { courier: carrier, orders: 0, consignments: 0, services: {} });
+    c.orders += 1;
+    c.consignments += parcels;
+    const sv = (c.services[service] = c.services[service] || { name: service, orders: 0, consignments: 0 });
+    sv.orders += 1;
+    sv.consignments += parcels;
+  }
+  const byBusiest = (a, b) => b.orders - a.orders || b.consignments - a.consignments || String(a.courier || a.name).localeCompare(String(b.courier || b.name));
+  return Object.values(agg)
+    .map(c => ({ ...c, services: Object.values(c.services).sort(byBusiest) }))
+    .sort(byBusiest);
 }
 
 // Local YYYY-MM-DD for "today" (server timezone).
@@ -69,13 +103,14 @@ function runDemo(req, res, session) {
   const rm    = Math.round(totalOrders * 0.60);
   const apc   = Math.round(totalOrders * 0.25);
   const fedex = Math.round(totalOrders * 0.10);
-  const otherOrders = Math.max(0, totalOrders - rm - apc - fedex);
-  const byCourier = [
-    { courier: 'Royal Mail', orders: rm,    consignments: rm },
-    { courier: 'APC',        orders: apc,   consignments: Math.round(apc   * 1.4) },
-    { courier: 'FedEx',      orders: fedex, consignments: Math.round(fedex * 1.5) },
+  const other = Math.max(0, totalOrders - rm - apc - fedex);
+  const demoOrders = [
+    ...Array.from({ length: rm }, () => ({ CourierServiceName: 'RM Tracked 48', NumberOfParcels: 1 })),
+    ...Array.from({ length: apc }, (_, i) => ({ CourierServiceName: 'APC Next Day', NumberOfParcels: i % 3 ? 1 : 2 })),
+    ...Array.from({ length: fedex }, (_, i) => ({ CourierServiceName: 'Fedex Express', NumberOfParcels: i % 2 ? 1 : 2 })),
+    ...Array.from({ length: other }, (_, i) => ({ CourierServiceName: i % 2 ? 'Collection in Person' : 'DTD Pallet - Next Day', NumberOfParcels: 1 })),
   ];
-  const trackedConsignments = byCourier.reduce((s, c) => s + c.consignments, 0);
+  const byCourier = aggregateByCourier(demoOrders);
 
   // A few ASNs booked in today.
   const asns = [];
@@ -102,8 +137,7 @@ function runDemo(req, res, session) {
       totalOrders,
       totalParcels,
       activeClients: byClient.length,
-      trackedConsignments,
-      otherOrders,
+      couriersUsed: byCourier.length,
       totalAsns: asns.length,
     },
   });
@@ -165,20 +199,8 @@ async function run(req, res, url, session) {
     }
     const byClient = Object.values(clientAgg).sort((a, b) => b.orders - a.orders);
 
-    // ── Aggregate by courier (Royal Mail / APC / FedEx only) ─────────────────
-    const courierAgg = {
-      'Royal Mail': { courier: 'Royal Mail', orders: 0, consignments: 0 },
-      'APC':        { courier: 'APC',        orders: 0, consignments: 0 },
-      'FedEx':      { courier: 'FedEx',      orders: 0, consignments: 0 },
-    };
-    let otherOrders = 0;
-    for (const o of despatchedToday) {
-      const cat = courierCategory(o.CourierServiceName);
-      if (!cat) { otherOrders += 1; continue; }
-      courierAgg[cat].orders       += 1;
-      courierAgg[cat].consignments += (o.NumberOfParcels || 1);
-    }
-    const byCourier = Object.values(courierAgg);
+    // ── Aggregate by courier (every courier used today) ──────────────────────
+    const byCourier = aggregateByCourier(despatchedToday);
 
     // ── ASNs booked in today ──────────────────────────────────────────────────
     send({ type: 'progress', message: 'Fetching ASNs booked in today…' });
@@ -210,7 +232,6 @@ async function run(req, res, url, session) {
     // ── Totals ────────────────────────────────────────────────────────────────
     const totalOrders       = despatchedToday.length;
     const totalParcels       = despatchedToday.reduce((s, o) => s + (o.NumberOfParcels || 1), 0);
-    const trackedConsignments = byCourier.reduce((s, c) => s + c.consignments, 0);
 
     send({
       type: 'done',
@@ -222,8 +243,7 @@ async function run(req, res, url, session) {
         totalOrders,
         totalParcels,
         activeClients: byClient.length,
-        trackedConsignments,
-        otherOrders,
+        couriersUsed: byCourier.length,
         totalAsns: asns.length,
       },
     });
@@ -233,4 +253,4 @@ async function run(req, res, url, session) {
   res.end();
 }
 
-module.exports = { meta, run };
+module.exports = { meta, run, courierCategory, aggregateByCourier };
